@@ -2,6 +2,8 @@
 import { createServer as createHttpServer, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { readFileSync } from "node:fs";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createAccountApp } from "./app.js";
 import { readConfig } from "./config.js";
@@ -16,11 +18,16 @@ function listen(server: Server, port: number): Promise<void> {
   });
 }
 
-function adapter(handle: (request: Request) => Promise<Response>) {
+export function adapter(handle: (request: Request) => Promise<Response>) {
   return (incoming: IncomingMessage, outgoing: ServerResponse): void => {
     const chunks: Buffer[] = [];
     incoming.on("data", (chunk: Buffer) => { chunks.push(chunk); });
     incoming.on("end", () => {
+      if (outgoing.destroyed) return;
+      const disconnect = new AbortController();
+      outgoing.once("close", () => {
+        if (!outgoing.writableFinished) disconnect.abort();
+      });
       const host = incoming.headers.host ?? "localhost";
       const protocol = incoming.socket && "encrypted" in incoming.socket && incoming.socket.encrypted ? "https" : "http";
       const url = new URL(incoming.url ?? "/", `${protocol}://${host}`);
@@ -33,8 +40,13 @@ function adapter(handle: (request: Request) => Promise<Response>) {
       const address = incoming.socket.remoteAddress;
       if (address && !headers.has("x-foss-earth-client")) headers.set("x-foss-earth-client", address);
       const body = chunks.length ? Buffer.concat(chunks) : undefined;
-      const request = new Request(url, { method: incoming.method, headers, body: body && incoming.method !== "GET" && incoming.method !== "HEAD" ? body : undefined });
+      const request = new Request(url, { method: incoming.method, headers, signal: disconnect.signal,
+        body: body && incoming.method !== "GET" && incoming.method !== "HEAD" ? body : undefined });
       void handle(request).then(async response => {
+        if (disconnect.signal.aborted) {
+          await response.body?.cancel();
+          return;
+        }
         const tuples: [string, string][] = [];
         response.headers.forEach((value, name) => {
           if (name.toLowerCase() === "set-cookie") return;
@@ -42,17 +54,11 @@ function adapter(handle: (request: Request) => Promise<Response>) {
         });
         for (const value of response.headers.getSetCookie()) tuples.push(["set-cookie", value]);
         outgoing.writeHead(response.status, tuples);
-        if (response.body) {
-          const reader = response.body.getReader();
-          const pump = async (): Promise<void> => {
-            const next = await reader.read();
-            if (next.done) { outgoing.end(); return; }
-            outgoing.write(Buffer.from(next.value));
-            await pump();
-          };
-          await pump();
-        } else outgoing.end();
+        // The Node wrapper cancels even a pending read on disconnect.
+        if (response.body) await pipeline(Readable.fromWeb(response.body), outgoing, { signal: disconnect.signal });
+        else outgoing.end();
       }).catch(error => {
+        if (disconnect.signal.aborted || outgoing.destroyed) return;
         console.error(error instanceof Error ? error.message : "Request failed.");
         if (!outgoing.headersSent) outgoing.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
         outgoing.end("The account service hit an unexpected error.");
@@ -77,6 +83,7 @@ export async function startServer(): Promise<Server> {
     providers,
     mail: config.mail ? httpsMailer(config.mail) : undefined,
     googleTilesKey: config.googleTilesKey,
+    tileEvaluation: config.tileEvaluation,
     rootsPerDay: config.rootsPerDay,
     rootsFirstDay: config.rootsFirstDay,
   });

@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
+import { IncomingMessage, ServerResponse } from "node:http";
+import { Socket } from "node:net";
 import { describe, expect, it } from "vitest";
 import { createAccountApp, type AccountApp, type Mailer } from "../src/app.js";
 import type { IdentityProof, OAuthProvider, ProviderId } from "../src/providers.js";
 import { ProviderError } from "../src/providers.js";
 import { openDatabase } from "../src/schema.js";
-import { DEFAULT_CLIENTS } from "../src/config.js";
+import { adapter } from "../src/server.js";
+import { DEFAULT_CLIENTS, readConfig } from "../src/config.js";
 import { runCli } from "../src/cli.js";
 
 const ORIGIN = "https://foss-earth.github.io";
@@ -183,6 +186,211 @@ describe("sign-in", () => {
 });
 
 describe("hosted tiles", () => {
+  it("consumes the prediction marker and rechecks current staff, client and limits before upstream", async () => {
+    const database = openDatabase(":memory:");
+    const calls: RequestInit[] = [];
+    const options = { database, accountOrigin: "https://login.foss.earth", clients: DEFAULT_CLIENTS,
+      providers: { google: provider("google") }, googleTilesKey: "test-key",
+      upstream: async (_url: string, init: RequestInit) => { calls.push(init); return new Response("model"); } };
+    const off = createAccountApp(options);
+    const ada = await signIn(off);
+    const bea = await signIn(off, "bea");
+    const settings = { memoryBytes: 512, maxTileBytes: 512, maxEntries: 2, maxPending: 1, predictionSeconds: 1,
+      maxPredictionMeters: 500, predictionRadiusMeters: 10, predictionErrorMeters: 4, maxPredictionBacklog: 3 };
+    const enabled = (overrides: Record<string, number> = {}, client = "earth") => createAccountApp({ ...options,
+      tileEvaluation: { developers: [], executives: [ada.accountId], clients: [client], settings: { ...settings, ...overrides } },
+    });
+    const service = enabled();
+    const marker = "x-earth-tile-prediction";
+    const base = "https://login.foss.earth/v1/3dtiles/";
+    const mesh = base + "mesh.glb?session=test";
+    const headers = { authorization: "Bearer " + ada.access, origin: ORIGIN };
+    const predict = (instance: AccountApp, url = mesh, extra: Record<string, string> = {}, method = "GET") =>
+      instance.handle(new Request(url, { method, headers: { ...headers, [marker]: "1", ...extra } }));
+    const denied = async (result: Promise<Response>) => {
+      const response = await result;
+      expect(response.status).toBe(403);
+      expect(response.headers.get("cache-control")).toContain("no-store");
+      expect(response.headers.has("x-earth-tile-evaluation")).toBe(false);
+    };
+    const preflight = await off.handle(new Request(mesh, { method: "OPTIONS", headers: { origin: ORIGIN,
+      "access-control-request-method": "GET", "access-control-request-headers": "authorization, " + marker } }));
+    const ordinary = await off.handle(new Request(mesh, { method: "OPTIONS", headers: { origin: ORIGIN,
+      "access-control-request-method": "GET", "access-control-request-headers": "authorization" } }));
+    expect(ordinary.headers.get("access-control-allow-headers")).not.toContain(marker);
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-headers")).toContain(marker);
+    await denied(predict(off));
+    await denied(predict(enabled({}, "fly")));
+    await denied(predict(service, mesh, { origin: "https://0sfs.github.io" }));
+    await denied(predict(service, mesh, { authorization: "Bearer " + bea.access }));
+    await denied(predict(service, mesh, { [marker]: "0" }));
+    await denied(predict(service, mesh, {}, "HEAD"));
+    await denied(predict(service, mesh, { range: "bytes=0-1" }));
+    for (const suffix of ["root.json", "child.json", "mesh.glb?key=ignored", "../map.glb"]) {
+      await denied(predict(service, base + suffix));
+    }
+    for (const field of Object.keys(settings)) await denied(predict(enabled({ [field]: 0 })));
+    expect(calls).toHaveLength(0);
+
+    expect((await off.handle(new Request(mesh, { headers }))).status).toBe(200);
+    expect((await predict(enabled({ memoryBytes: 0, storageBytes: 512 }))).status).toBe(200);
+    expect((await predict(service)).status).toBe(200);
+    expect(calls).toHaveLength(3);
+    for (const call of calls) expect(new Headers(call.headers).has(marker)).toBe(false);
+    // The last successful request populated the normal child-token cache.
+    expect(runCli(["account", "disable", "--email", "ada@example.com"], database, { log() {}, error() {} }, new Date())).toBe(0);
+    await denied(predict(service));
+    expect(calls).toHaveLength(3);
+    database.close();
+  });
+
+  it("propagates cancellation to in-flight tile requests and skips requests already cancelled", async () => {
+    const calls: RequestInit[] = [];
+    const service = app({ upstream: async (_url, init) => {
+      calls.push(init);
+      return new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason)));
+    } });
+    const signed = await signIn(service);
+    const controller = new AbortController();
+    const get = () => service.handle(new Request("https://login.foss.earth/v1/3dtiles/model.glb", {
+      headers: { authorization: "Bearer " + signed.access, origin: ORIGIN }, signal: controller.signal,
+    }));
+    const pending = get();
+    expect(calls[0]?.signal?.aborted).toBe(false);
+    controller.abort();
+    expect(calls[0]?.signal?.aborted).toBe(true);
+    await pending;
+    await get();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("cancels an upstream body stalled mid-read when the browser disconnects", async () => {
+    let upstreamSignal: AbortSignal | undefined;
+    let cancelled = false;
+    const service = app({ upstream: async (_url, init) => {
+      upstreamSignal = init.signal ?? undefined;
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }));
+    } });
+    const signed = await signIn(service);
+    const incoming = new IncomingMessage(new Socket());
+    incoming.method = "GET";
+    incoming.url = "/v1/3dtiles/model.glb";
+    incoming.headers = { host: "login.foss.earth", authorization: "Bearer " + signed.access, origin: ORIGIN };
+    const outgoing = new ServerResponse(incoming);
+    adapter(service.handle)(incoming, outgoing);
+    incoming.emit("end");
+    await new Promise(resolve => setImmediate(resolve));
+    expect(outgoing.headersSent).toBe(true);
+    outgoing.emit("close");
+    await new Promise(resolve => setImmediate(resolve));
+    expect(upstreamSignal?.aborted).toBe(true);
+    expect(cancelled).toBe(true);
+    incoming.socket.destroy();
+  });
+
+  it("delivers experimental limits only to explicitly listed accounts on their own client and a fresh root", async () => {
+    const database = openDatabase(":memory:");
+    const options = { database, accountOrigin: "https://login.foss.earth", clients: DEFAULT_CLIENTS,
+      providers: { google: provider("google") }, googleTilesKey: "test-key",
+      upstream: async () => new Response("tile", { headers: {
+        "x-earth-tile-evaluation": "untrusted", "cache-control": "max-age=60", age: "1", date: new Date().toUTCString(),
+      } }) };
+    const normal = createAccountApp(options);
+    const ada = await signIn(normal);
+    const bea = await signIn(normal, "bea");
+    const get = (service: AccountApp, token: string, origin = ORIGIN, filename = "root.json") =>
+      service.handle(new Request("https://login.foss.earth/v1/3dtiles/" + filename + "?dev=1", {
+        headers: { origin, authorization: "Bearer " + token, "x-earth-tile-evaluation": "1" },
+      }));
+    const header = "x-earth-tile-evaluation";
+    const settings = { memoryBytes: 1024, storageBytes: 8192, predictionSeconds: 1.25 };
+    const internal = (overrides: Record<string, unknown> = {}) => createAccountApp({ ...options,
+      tileEvaluation: readConfig({ TILE_EVALUATION: JSON.stringify({
+        enabled: true, developers: [ada.accountId], executives: [], clients: ["earth"], settings, ...overrides,
+      }) }).tileEvaluation,
+    });
+    expect((await get(normal, ada.access)).headers.has(header)).toBe(false);
+    expect((await get(internal({ enabled: false }), ada.access)).headers.has(header)).toBe(false);
+    expect((await get(internal(), bea.access)).headers.has(header)).toBe(false);
+    expect((await get(internal({ clients: ["fly"] }), ada.access)).headers.has(header)).toBe(false);
+    expect((await get(internal(), ada.access, "https://0sfs.github.io")).headers.has(header)).toBe(false);
+    expect((await get(internal(), "invalid")).status).toBe(401);
+    for (const instance of [internal(), internal({ developers: [], executives: [ada.accountId] })]) {
+      const root = await get(instance, ada.access);
+      expect(root.headers.get("cache-control")).toContain("no-store");
+      expect(root.headers.get("access-control-expose-headers")).toContain(header);
+      const grant = JSON.parse(root.headers.get(header)!);
+      expect(grant).toEqual({ ...settings, expiresAt: expect.any(Number) });
+      expect(grant.expiresAt).toBeGreaterThan(Date.now());
+      const child = await get(instance, ada.access, ORIGIN, "model.glb");
+      expect(child.headers.get("age")).toBe("1");
+      expect(child.headers.has(header)).toBe(false);
+    }
+    expect(() => internal({ settings: { developers: ["forbidden"] } })).toThrow(/tile evaluation/i);
+    expect(() => internal({ developers: "*" })).toThrow(/tile evaluation/i);
+    for (const invalidSettings of [{ unknown: 1 }, { maxEntries: -1 }, { maxEntries: 1.5 }, { minSavingsPercent: 101 }, { maxGpuBytes: 1, targetGpuBytes: 2 }]) {
+      expect(() => readConfig({ TILE_EVALUATION: JSON.stringify({ enabled: true, developers: [ada.accountId], executives: [], clients: ["earth"], settings: invalidSettings }) }))
+        .toThrow(/tile evaluation/i);
+    }
+    database.close();
+  });
+
+  it("does not grant a missed or denied root, or grant an unlisted account", async () => {
+    const database = openDatabase(":memory:");
+    let status = 200;
+    const base = { database, accountOrigin: "https://login.foss.earth", clients: DEFAULT_CLIENTS,
+      providers: { google: provider("google") }, googleTilesKey: "test-key", rootsFirstDay: 1,
+      upstream: async () => new Response("synthetic root", { status, headers: {
+        "x-earth-tile-evaluation": "upstream must not grant", "cache-control": "max-age=60",
+      } }) };
+    const normal = createAccountApp(base);
+    const evaluator = await signIn(normal);
+    const unlisted = await signIn(normal, "bea");
+    const settings = { memoryBytes: 256, storageBytes: 0, maxTileBytes: 256, maxEntries: 1, maxPending: 1 };
+    const makeService = () => createAccountApp({ ...base,
+      tileEvaluation: readConfig({ TILE_EVALUATION: JSON.stringify({ enabled: true, developers: [evaluator.accountId], executives: [], clients: ["earth"], settings }) }).tileEvaluation,
+    });
+    const grantService = makeService();
+    const get = (service: AccountApp, token: string) => service.handle(new Request("https://login.foss.earth/v1/3dtiles/root.json", {
+      headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
+    }));
+    status = 503;
+    const failed = await get(grantService, evaluator.access);
+    expect(failed.status).toBe(503);
+    expect(failed.headers.has("x-earth-tile-evaluation")).toBe(false);
+    status = 200;
+    const root = await get(grantService, evaluator.access);
+    expect(root.status).toBe(200);
+    expect(root.headers.has("x-earth-tile-evaluation")).toBe(true);
+    const quota = await get(grantService, evaluator.access);
+    expect(quota.status).toBe(402);
+    expect(quota.headers.has("x-earth-tile-evaluation")).toBe(false);
+    expect((await get(makeService(), unlisted.access)).headers.has("x-earth-tile-evaluation")).toBe(false);
+    database.close();
+  });
+
+  it("does not expose freshness metadata when an upstream Vary is unsupported", async () => {
+    const database = openDatabase(":memory:");
+    const options = { database, accountOrigin: "https://login.foss.earth", clients: DEFAULT_CLIENTS,
+      providers: { google: provider("google") }, googleTilesKey: "test-key",
+      upstream: async () => new Response("synthetic tile", { headers: {
+        "cache-control": "public, max-age=60", age: "0", date: new Date().toUTCString(), vary: "Authorization",
+      } }) };
+    const signed = await signIn(createAccountApp(options));
+    const base = createAccountApp({ ...options,
+      tileEvaluation: readConfig({ TILE_EVALUATION: JSON.stringify({ enabled: true, developers: [signed.accountId], executives: [], clients: ["earth"], settings: {} }) }).tileEvaluation,
+    });
+    const response = await base.handle(new Request("https://login.foss.earth/v1/3dtiles/mesh.glb", {
+      headers: { origin: ORIGIN, authorization: `Bearer ${signed.access}` },
+    }));
+    expect(response.status).toBe(200);
+    expect(response.headers.has("age")).toBe(false);
+    expect(response.headers.has("date")).toBe(false);
+    expect(response.headers.get("access-control-expose-headers")).toBeNull();
+    database.close();
+  });
+
   it("adds the server key, spends a root only on success, and stops at the budget", async () => {
     let clock = new Date("2026-10-27T15:00:00.000Z");
     const calls: string[] = [];

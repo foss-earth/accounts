@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { TileEvaluation } from "./config.js";
 import { emailSentPage, loginPage, messagePage } from "./pages.js";
 import type { OAuthProvider, ProviderId } from "./providers.js";
 import { ProviderError } from "./providers.js";
@@ -14,6 +15,7 @@ const SESSION_COOKIE = "fe_session";
 const LOGIN_COOKIE = "fe_login";
 const TILES_PREFIX = "/v1/3dtiles/";
 const ROOT_PATH = "/v1/3dtiles/root.json";
+const PREDICTION_HEADER = "x-earth-tile-prediction";
 const CACHE_MS = 60_000;
 
 export interface Mailer {
@@ -27,6 +29,7 @@ export interface AccountAppOptions {
   providers: Partial<Record<ProviderId, OAuthProvider>>;
   mail?: Mailer;
   googleTilesKey?: string | null;
+  tileEvaluation?: TileEvaluation;
   rootsPerDay?: number;
   rootsFirstDay?: number;
   now?: () => Date;
@@ -35,6 +38,7 @@ export interface AccountAppOptions {
 
 interface TokenCacheEntry {
   account: AccountRow | null;
+  clientId: string;
   expiresAt: string;
   checkedAt: number;
 }
@@ -49,6 +53,15 @@ export function createAccountApp(options: AccountAppOptions): AccountApp {
   const rootsFirstDay = options.rootsFirstDay ?? 10;
   const upstream = options.upstream ?? ((url, init) => fetch(url, init));
   const origins = registeredOrigins(options.clients);
+  const evaluation = options.tileEvaluation;
+  const evaluators = new Set([...(evaluation?.developers ?? []), ...(evaluation?.executives ?? [])]);
+  const evaluationOrigins = new Map(options.clients.filter(client => evaluation?.clients.includes(client.id))
+    .map(client => [client.id, registeredOrigins([client])]));
+  const limits = evaluation?.settings;
+  const predictionsEnabled = limits && (limits.memoryBytes > 0 || limits.storageBytes > 0)
+    && limits.maxTileBytes > 0 && limits.maxEntries > 0 && limits.maxPending > 0
+    && limits.predictionSeconds > 0 && limits.maxPredictionMeters > 0 && limits.predictionRadiusMeters > 0
+    && limits.maxPredictionBacklog > 0 && limits.predictionErrorMeters > 0;
   const tokenCache = new Map<string, TokenCacheEntry>();
   const mailHits = new Map<string, number[]>();
 
@@ -164,11 +177,21 @@ export function createAccountApp(options: AccountAppOptions): AccountApp {
         headers: {
           "access-control-allow-origin": origin,
           "access-control-allow-methods": "GET, POST, OPTIONS",
-          "access-control-allow-headers": "authorization, content-type",
+          "access-control-allow-headers": url.pathname.startsWith(TILES_PREFIX) &&
+            request.headers.get("access-control-request-headers")?.split(",").some(name => name.trim().toLowerCase() === PREDICTION_HEADER)
+            ? `authorization, content-type, ${PREDICTION_HEADER}` : "authorization, content-type",
           "access-control-max-age": "600",
-          vary: "Origin",
+          vary: "Origin, Access-Control-Request-Headers",
         },
       });
+    }
+    const prediction = request.headers.get(PREDICTION_HEADER);
+    if (prediction !== null) {
+      if (prediction !== "1" || !predictionsEnabled || !options.googleTilesKey || request.method !== "GET"
+        || !tilesPath(url)?.endsWith(".glb") || url.searchParams.has("key") || request.headers.has("range")) {
+        return json({ error: "forbidden" }, 403, request);
+      }
+      return proxyTiles(request, url, true);
     }
     if (request.method === "GET" && url.pathname === "/health") return json({ ok: true }, 200);
     if (request.method === "GET" && url.pathname === "/authorize") return authorize(request, url);
@@ -179,7 +202,7 @@ export function createAccountApp(options: AccountAppOptions): AccountApp {
     if (request.method === "GET" && url.pathname === "/email/verify") return verifyEmail(url);
     if (request.method === "POST" && url.pathname === "/token") return token(request);
     if (request.method === "GET" && url.pathname === "/logout") return logout(request, url);
-    if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith(TILES_PREFIX)) return proxyTiles(request, url);
+    if ((request.method === "GET" || request.method === "HEAD") && url.pathname.startsWith(TILES_PREFIX)) return proxyTiles(request, url, false);
     return html(messagePage("Not found", "That page is not on this server."), 404);
   }
 
@@ -312,15 +335,19 @@ export function createAccountApp(options: AccountAppOptions): AccountApp {
     return new Response(null, { status: 302, headers });
   }
 
-  async function proxyTiles(request: Request, url: URL): Promise<Response> {
+  async function proxyTiles(request: Request, url: URL, prediction: boolean): Promise<Response> {
     const origin = allow(request);
-    if (!origin) return new Response(null, { status: 403 });
+    if (!origin) return prediction ? json({ error: "forbidden" }, 403, request) : new Response(null, { status: 403 });
     const path = tilesPath(url);
     if (!path) return json({ error: "path" }, 400, request);
     const header = request.headers.get("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : "";
     const at = now();
-    const resolved = resolveBearer(token, path === ROOT_PATH, at);
+    // A previously approved browser may still have a live grant after an
+    // operator change. Check each speculative request before contacting Google.
+    const resolved = resolveBearer(token, prediction || path === ROOT_PATH, at);
+    const eligible = resolved && evaluators.has(resolved.account.id) && evaluationOrigins.get(resolved.clientId)?.has(origin);
+    if (prediction && !eligible) return json({ error: "forbidden" }, 403, request);
     if (!resolved) return json({ error: "unauthorized" }, 401, request);
     if (!options.googleTilesKey) return json({ error: "unavailable" }, 503, request);
     const upstreamUrl = new URL(`https://tile.googleapis.com${path}`);
@@ -331,7 +358,8 @@ export function createAccountApp(options: AccountAppOptions): AccountApp {
     if (reservation && !reservation.ok) return json({ error: "quota", resetsAt: reservation.resetsAt }, 402, request);
     let response: Response;
     try {
-      response = await upstream(upstreamUrl.toString(), { method: "GET", redirect: "manual" });
+      request.signal.throwIfAborted();
+      response = await upstream(upstreamUrl.toString(), { method: "GET", redirect: "manual", signal: request.signal });
     } catch {
       if (reservation?.ok) reservation.refund();
       return json({ error: "upstream" }, 502, request);
@@ -346,26 +374,46 @@ export function createAccountApp(options: AccountAppOptions): AccountApp {
     if (etag) headers.set("etag", etag);
     headers.set("access-control-allow-origin", origin);
     headers.set("cross-origin-resource-policy", "cross-origin");
-    headers.set("vary", "Origin");
-    if (request.method === "HEAD") return new Response(null, { status: response.status, headers });
+    // All proxy responses use the same account boundary, including responses
+    // made before a sign-in change. A root always requires an entitlement check.
+    headers.set("vary", "Origin, Authorization");
+    if (isRoot) headers.set("cache-control", "private, no-store");
+    if (evaluation && eligible && response.status === 200 && request.method === "GET") {
+      if (isRoot) {
+        // Read the permission on a freshly authenticated root only. Never cache or forward
+        // an upstream grant, and never make this a property of a saved browser session.
+        headers.set("access-control-expose-headers", "x-earth-tile-evaluation");
+        headers.set("x-earth-tile-evaluation", JSON.stringify({ ...evaluation.settings, expiresAt: Date.parse(resolved.expiresAt) }));
+      } else if (response.headers.has("age") && response.headers.has("date")
+        && (response.headers.get("vary") ?? "").split(",").every(name => /^(?:origin|accept-encoding)?$/i.test(name.trim()))) {
+        headers.set("access-control-expose-headers", "Age, Date");
+        headers.set("age", response.headers.get("age")!);
+        headers.set("date", response.headers.get("date")!);
+      }
+    }
+    if (request.method === "HEAD") {
+      void response.body?.cancel().catch(() => {});
+      return new Response(null, { status: response.status, headers });
+    }
     return new Response(response.body, { status: response.status, headers });
   }
 
-  function resolveBearer(token: string, fresh: boolean, at: Date): { account: AccountRow } | null {
+  function resolveBearer(token: string, fresh: boolean, at: Date): { account: AccountRow; clientId: string; expiresAt: string } | null {
     if (!token) return null;
     const hash = sha256(token);
     const cached = tokenCache.get(hash);
     if (!fresh && cached && at.getTime() - cached.checkedAt < CACHE_MS) {
       if (!cached.account || cached.account.disabled_at || cached.expiresAt <= at.toISOString()) return null;
-      return { account: cached.account };
+      return { account: cached.account, clientId: cached.clientId, expiresAt: cached.expiresAt };
     }
     const resolved = resolveAccessToken(options.database, token, at);
     tokenCache.set(hash, {
       account: resolved?.account ?? null,
+      clientId: resolved?.clientId ?? "",
       expiresAt: resolved?.expiresAt ?? at.toISOString(),
       checkedAt: at.getTime(),
     });
-    return resolved ? { account: resolved.account } : null;
+    return resolved;
   }
 
   return { handle };
